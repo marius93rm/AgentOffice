@@ -61,6 +61,7 @@ export function createChatController<Update extends Payload>(
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let retryDelay = LIVE_RETRY_START_MS;
+  let live = false;
   let connecting = false;
 
   const show = (next: ChatState) => {
@@ -72,6 +73,12 @@ export function createChatController<Update extends Payload>(
     if (connecting === next) return;
     connecting = next;
     if (alive) sink.connecting?.(next);
+  };
+
+  const setLive = (next: boolean) => {
+    if (live === next) return;
+    live = next;
+    if (alive) sink.live(next);
   };
 
   const clearRetry = (resetDelay = true) => {
@@ -150,7 +157,7 @@ export function createChatController<Update extends Payload>(
     pending = [];
     if (flushTimer) clearTimeout(flushTimer);
     flushTimer = null;
-    if (alive) sink.live(false);
+    setLive(false);
   };
 
   const acquire = (retrying = false) => {
@@ -161,7 +168,7 @@ export function createChatController<Update extends Payload>(
     }
     clearRetry(false);
     setConnecting(true);
-    if (alive) sink.live(false);
+    setLive(false);
     let mine: Lease | null = null;
     const onUpdate = (update: Update) => {
       if (lease !== mine || !mine) return;
@@ -172,7 +179,7 @@ export function createChatController<Update extends Payload>(
         pending = [];
         if (flushTimer) clearTimeout(flushTimer);
         flushTimer = null;
-        if (alive) sink.live(false);
+        setLive(false);
         refetch();
         scheduleRetry();
         return;
@@ -192,7 +199,7 @@ export function createChatController<Update extends Payload>(
         if (lease !== mine) return;
         lease = null;
         setConnecting(false);
-        if (alive) sink.live(false);
+        setLive(false);
         refetch();
         scheduleRetry();
       },
@@ -212,7 +219,7 @@ export function createChatController<Update extends Payload>(
         if (lease !== held) return;
         clearRetry();
         setConnecting(false);
-        if (alive) sink.live(true);
+        setLive(true);
         refetch();
       },
       () => {
