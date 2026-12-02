@@ -97,9 +97,10 @@ describe("createChatController", () => {
     const { daemon, chat, lives } = setup();
     chat.update(want("w", "working"));
     expect(daemon.log).toEqual(["subscribe w"]);
-    expect(lives).toEqual([true]);
+    expect(lives).toEqual([]);
     daemon.ready.get("w")?.resolve();
     await flushPromises();
+    expect(lives).toEqual([true]);
     expect(daemon.log).toEqual(["subscribe w", "refetch w"]);
   });
 
@@ -176,16 +177,17 @@ describe("createChatController", () => {
     expect(daemon.log).toEqual(["subscribe w", "refetch w", "release w", "refetch w"]);
   });
 
-  it("is loaded, not followed, when the budget is spent, and asks again only on refresh", async () => {
+  it("is loaded, not followed, when the budget is spent, and schedules a retry", async () => {
     const { daemon, hub, chat, lives } = setup(1);
     hub.acquire("other", () => {}, { view: {}, rank: 0, onRevoked() {} });
     chat.update(want("w", "working"));
     // A view at its share keeps its slot: the chat goes without.
     expect(daemon.log).toEqual(["subscribe other", "refetch w"]);
     expect(lives).toEqual([]);
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
     chat.refresh();
     expect(daemon.log.slice(2)).toEqual([]);
+    expect(vi.getTimerCount()).toBe(1);
   });
 
   it("says it is no longer live on a subscription error, and keeps what it shows", async () => {
