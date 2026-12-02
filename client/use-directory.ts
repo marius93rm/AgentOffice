@@ -11,6 +11,7 @@ export interface Directory {
   workspaces: ReadonlyMap<string, PaseoWorkspace>;
   phase: "loading" | "ready" | "error";
   error: string | null;
+  workspaceError: string | null;
   truncated: boolean;
   reload: () => void;
 }
@@ -27,6 +28,7 @@ export function useDirectory(paseo: PaseoApi, shown = true): Directory {
   const [workspaces, setWorkspaces] = useState<ReadonlyMap<string, PaseoWorkspace>>(() => new Map());
   const [phase, setPhase] = useState<Directory["phase"]>("loading");
   const [error, setError] = useState<string | null>(null);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [truncated, setTruncated] = useState(false);
   const controller = useRef<DirectoryController | null>(null);
 
@@ -38,6 +40,7 @@ export function useDirectory(paseo: PaseoApi, shown = true): Directory {
       workspaces: setWorkspaces,
       phase: setPhase,
       error: setError,
+      workspaceError: setWorkspaceError,
       truncated: setTruncated,
     });
     controller.current = mine;
@@ -50,7 +53,7 @@ export function useDirectory(paseo: PaseoApi, shown = true): Directory {
 
   const reload = useCallback(() => controller.current?.reload(), []);
 
-  return { agents, workspaces, phase, error, truncated, reload };
+  return { agents, workspaces, phase, error, workspaceError, truncated, reload };
 }
 
 /** Runs `onWake` once, just past `at`; nothing while `at` is null. `turn` re-arms it for the same moment. */

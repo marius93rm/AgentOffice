@@ -12,6 +12,8 @@ import type { FeedHub, Lease } from "./feed-hub";
 
 /** Stream chunks arrive many times a second; the chat is drawn again this often. */
 export const FLUSH_MS = 100;
+const LIVE_RETRY_START_MS = 2_000;
+const LIVE_RETRY_MAX_MS = 30_000;
 
 type Payload = Parameters<typeof reduceChat>[1];
 
@@ -25,6 +27,7 @@ export interface ChatSink {
   state(state: ChatState): void;
   phase(phase: "loading" | "ready" | "error"): void;
   live(live: boolean): void;
+  connecting?(connecting: boolean): void;
 }
 
 export interface ChatController {
@@ -56,10 +59,35 @@ export function createChatController<Update extends Payload>(
   let loading: { arrived: Update[]; again: boolean } | null = null;
   let pending: Update[] = [];
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryDelay = LIVE_RETRY_START_MS;
+  let connecting = false;
 
   const show = (next: ChatState) => {
     current = next;
     if (alive) sink.state(next);
+  };
+
+  const setConnecting = (next: boolean) => {
+    if (connecting === next) return;
+    connecting = next;
+    if (alive) sink.connecting?.(next);
+  };
+
+  const clearRetry = (resetDelay = true) => {
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = null;
+    if (resetDelay) retryDelay = LIVE_RETRY_START_MS;
+  };
+
+  const scheduleRetry = () => {
+    if (retryTimer || !alive || lease || !wantsLive(wanted)) return;
+    const delay = retryDelay;
+    retryDelay = Math.min(retryDelay * 2, LIVE_RETRY_MAX_MS);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (alive && !lease && wantsLive(wanted)) acquire(true);
+    }, delay);
   };
 
   const refetch = () => {
@@ -115,6 +143,8 @@ export function createChatController<Update extends Payload>(
   };
 
   const release = () => {
+    clearRetry();
+    setConnecting(false);
     lease?.release();
     lease = null;
     pending = [];
@@ -123,16 +153,28 @@ export function createChatController<Update extends Payload>(
     if (alive) sink.live(false);
   };
 
-  const acquire = () => {
+  const acquire = (retrying = false) => {
     const target = wanted.agentId;
-    if (!target) return;
+    if (!alive || !target || !wantsLive(wanted)) {
+      setConnecting(false);
+      return;
+    }
+    clearRetry(false);
+    setConnecting(true);
+    if (alive) sink.live(false);
     let mine: Lease | null = null;
     const onUpdate = (update: Update) => {
       if (lease !== mine || !mine) return;
       if (update.event.type === "error") {
         // The SDK has already let the subscription go; what was loaded stays.
         lease = null;
+        setConnecting(false);
+        pending = [];
+        if (flushTimer) clearTimeout(flushTimer);
+        flushTimer = null;
         if (alive) sink.live(false);
+        refetch();
+        scheduleRetry();
         return;
       }
       if (loading) {
@@ -149,34 +191,46 @@ export function createChatController<Update extends Payload>(
       onRevoked() {
         if (lease !== mine) return;
         lease = null;
+        setConnecting(false);
         if (alive) sink.live(false);
+        refetch();
+        scheduleRetry();
       },
     });
     if (!mine) {
       // The budget is spent: the chat is loaded, not followed.
-      refetch();
+      setConnecting(false);
+      if (!retrying) refetch();
+      scheduleRetry();
       return;
     }
     lease = mine;
-    if (alive) sink.live(true);
     const held = mine;
     // Live delivery only starts once the daemon confirms; what came before is in the page.
     held.ready.then(
       () => {
-        if (lease === held) refetch();
+        if (lease !== held) return;
+        clearRetry();
+        setConnecting(false);
+        if (alive) sink.live(true);
+        refetch();
       },
       () => {
         if (lease !== held) return;
+        setConnecting(false);
         release();
         refetch();
+        scheduleRetry();
       },
     );
   };
 
   return {
     update(next) {
+      const previous = wanted;
       const actions = chatActions(wanted, next, lease !== null);
       wanted = next;
+      if (previous.agentId !== next.agentId || !wantsLive(next)) clearRetry();
       if (actions.release) release();
       if (actions.clear) {
         loading = null;
@@ -193,7 +247,10 @@ export function createChatController<Update extends Payload>(
       if (actions.refetch) refetch();
     },
     refresh() {
-      if (wantsLive(wanted) && !lease) acquire();
+      if (wantsLive(wanted) && !lease) {
+        clearRetry();
+        acquire();
+      }
       else refetch();
     },
     dispose() {

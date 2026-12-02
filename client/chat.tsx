@@ -1,12 +1,11 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon, ScrollView } from "@getpaseo/plugin/client/react-native";
+import { copyText, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/react-native";
 import type { PaseoApi } from "./paseo-types";
-import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Pressable,
   Text,
   View,
-  type LayoutChangeEvent,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   type ScrollView as NativeScrollView,
@@ -14,19 +13,20 @@ import {
   type TextStyle,
   type ViewStyle,
 } from "react-native";
-import { FOLLOWING, bounded, chatRows, followResize, followScroll, readableText, type ChatItem, type ChatRow } from "./chat-model";
+import { bounded, chatRows, readableText, type ChatItem, type ChatRow } from "./chat-model";
 import type { CrewState } from "./model";
 import { Button, IconButton, Muted, font, pressStyle, radius, space } from "./ui";
 import { useChat } from "./use-chat";
-import { anchorScroll } from "./web";
 
 /**
  * Under a list row the chat has no scroller of its own, which a list row cannot hold
  * reliably on every platform: it draws this many of its last lines, each message cut
  * to this many characters, and points to the full chat for the rest.
  */
-const COMPACT_ROWS = 6;
-const COMPACT_CHARS = 280;
+const COMPACT_ROWS = 4;
+const COMPACT_CHARS = 200;
+const PANEL_ROWS = 6;
+const PANEL_CHARS = 320;
 
 const TOOL_ICON: Record<string, string> = {
   running: "Loader",
@@ -41,7 +41,8 @@ function conciseToolSummary(summary: string): string {
 }
 
 type MessageBlock =
-  | { kind: "paragraph" | "code" | "quote"; text: string }
+  | { kind: "paragraph" | "quote"; text: string }
+  | { kind: "code"; text: string; complete: boolean }
   | { kind: "heading"; text: string; level: number }
   | { kind: "list"; text: string; marker: string };
 
@@ -59,7 +60,7 @@ function assistantBlocks(text: string): MessageBlock[] {
     if (/^\s*```/.test(line)) {
       flushParagraph();
       if (inCode) {
-        blocks.push({ kind: "code", text: code.join("\n") });
+        blocks.push({ kind: "code", text: code.join("\n"), complete: true });
         code = [];
       }
       inCode = !inCode;
@@ -89,7 +90,7 @@ function assistantBlocks(text: string): MessageBlock[] {
     paragraph.push(line.trim());
   }
   flushParagraph();
-  if (code.length) blocks.push({ kind: "code", text: code.join("\n") });
+  if (code.length) blocks.push({ kind: "code", text: code.join("\n"), complete: false });
   return blocks;
 }
 
@@ -117,37 +118,50 @@ function inlineMarkdown(text: string, theme: PluginTheme): ReactNode[] {
 }
 
 /** A compact native Markdown treatment for assistant output, without a platform-specific renderer. */
-function AssistantText({ theme, text, roomy }: { theme: PluginTheme; text: string; roomy: boolean }) {
+function AssistantText({ theme, text, roomy, dense, onCopy, onOpen }: {
+  theme: PluginTheme; text: string; roomy: boolean; dense: boolean;
+  onCopy: ((text: string) => void) | null; onOpen: (() => void) | null;
+}) {
   const blocks = useMemo(() => assistantBlocks(text), [text]);
-  const bodyStyle: StyleProp<TextStyle> = { color: theme.colors.foreground, fontSize: roomy ? 15 : font.base, lineHeight: roomy ? 23 : 19 };
+  const shown = dense ? blocks.slice(0, 3) : blocks;
+  const bodyStyle: StyleProp<TextStyle> = { color: theme.colors.foreground,
+    fontSize: dense ? font.xs : roomy ? 15 : font.base, lineHeight: dense ? 14 : roomy ? 23 : 19 };
   return (
-    <View style={{ gap: space.sm }}>
-      {blocks.map((block, index) => {
+    <View style={{ gap: dense ? space.xs : space.sm }}>
+      {shown.map((block, index) => {
         if (block.kind === "code") {
-          return <Text key={index} selectable style={{ color: theme.colors.foregroundMuted, backgroundColor: theme.colors.surface1,
-            borderRadius: radius.sm, padding: space.sm, fontFamily: "monospace", fontSize: roomy ? 13 : font.xs, lineHeight: roomy ? 20 : 16 }}>
-            {block.text}
-          </Text>;
+          return (
+            <View key={index} style={{ backgroundColor: theme.colors.surface1, borderRadius: radius.sm, padding: space.sm }}>
+              {onCopy && block.complete ? <View style={{ flexDirection: "row", justifyContent: "flex-end", marginBottom: space.xs }}>
+                <IconButton theme={theme} icon="Copy" label="Copy code block" size={roomy ? 44 : 28} onPress={() => onCopy(block.text)} />
+              </View> : null}
+              <Text selectable style={{ color: theme.colors.foregroundMuted, fontFamily: "monospace",
+                fontSize: dense ? font.xs : roomy ? 13 : font.xs, lineHeight: dense ? 14 : roomy ? 20 : 16 }}
+                numberOfLines={dense ? 4 : undefined}>{block.text}</Text>
+            </View>
+          );
         }
         if (block.kind === "heading") {
           return <Text key={index} accessibilityRole="header" style={{ color: theme.colors.foreground,
-            fontSize: roomy ? block.level <= 2 ? 17 : 15 : block.level <= 2 ? 15 : 13,
-            lineHeight: roomy ? 23 : 20, fontWeight: "700", marginTop: index > 0 ? space.xs : 0 }}>
-            {inlineMarkdown(block.text, theme)}
+            fontSize: dense ? block.level <= 2 ? 13 : 12 : roomy ? block.level <= 2 ? 17 : 15 : block.level <= 2 ? 15 : 13,
+            lineHeight: dense ? 16 : roomy ? 23 : 20, fontWeight: "700", marginTop: index > 0 ? space.xs : 0 }}
+            numberOfLines={dense ? 2 : undefined}>
+            {inlineMarkdown(readableText(block.text), theme)}
           </Text>;
         }
         if (block.kind === "list") {
           return <View key={index} style={{ flexDirection: "row", alignItems: "flex-start", gap: space.sm, paddingLeft: space.xs }}>
-            <Text style={[bodyStyle, { color: theme.colors.foregroundMuted, minWidth: block.marker.length > 1 ? 22 : 12 }]}>{block.marker}</Text>
-            <Text selectable style={[bodyStyle, { flex: 1 }]}>{inlineMarkdown(block.text, theme)}</Text>
+            <Text style={[bodyStyle, { color: theme.colors.foregroundMuted, minWidth: block.marker.length > 1 ? 22 : 12 }]} numberOfLines={dense ? 2 : undefined}>{block.marker}</Text>
+            <Text selectable style={[bodyStyle, { flex: 1 }]} numberOfLines={dense ? 2 : undefined}>{inlineMarkdown(readableText(block.text), theme)}</Text>
           </View>;
         }
         if (block.kind === "quote") {
           return <Text key={index} selectable style={[bodyStyle, { color: theme.colors.foregroundMuted, borderLeftWidth: 2,
-            borderLeftColor: theme.colors.border, paddingLeft: space.sm }]}>{inlineMarkdown(block.text, theme)}</Text>;
+            borderLeftColor: theme.colors.border, paddingLeft: space.sm }]} numberOfLines={dense ? 2 : undefined}>{inlineMarkdown(readableText(block.text), theme)}</Text>;
         }
-        return <Text key={index} selectable style={bodyStyle}>{inlineMarkdown(block.text, theme)}</Text>;
+        return <Text key={index} selectable style={bodyStyle} numberOfLines={dense ? 3 : undefined}>{inlineMarkdown(readableText(block.text), theme)}</Text>;
       })}
+      {dense && blocks.length > shown.length ? <Pointer theme={theme} label="More in the full chat" onOpen={onOpen} /> : null}
     </View>
   );
 }
@@ -156,10 +170,12 @@ function Pointer({
   theme,
   label,
   onOpen,
+  roomy = false,
 }: {
   theme: PluginTheme;
   label: string;
   onOpen: (() => void) | null;
+  roomy?: boolean;
 }) {
   const body = (
     <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
@@ -175,7 +191,15 @@ function Pointer({
       accessibilityRole="link"
       accessibilityLabel={`${label}. Open the agent`}
       onPress={onOpen}
-      style={pressStyle(({ hovered }) => ({ opacity: hovered ? 0.7 : 1, alignSelf: "flex-start" }))}
+      style={pressStyle(({ hovered, pressed }) => ({
+        minHeight: roomy ? 44 : 32,
+        paddingHorizontal: space.xs,
+        paddingVertical: roomy ? space.xs : 2,
+        borderRadius: radius.md,
+        justifyContent: "center",
+        opacity: hovered || pressed ? 0.7 : 1,
+        alignSelf: "flex-start",
+      }))}
     >
       {body}
     </Pressable>
@@ -187,16 +211,20 @@ const Row = memo(function Row({
   row,
   streaming,
   onOpen,
+  onCopy,
   maxChars,
   roomy,
+  dense,
 }: {
   theme: PluginTheme;
   row: ChatRow;
   streaming: boolean;
   onOpen: (() => void) | null;
+  onCopy: ((text: string) => void) | null;
   /** Cuts each message to this many characters. */
   maxChars?: number;
   roomy: boolean;
+  dense: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
   const { colors } = theme;
@@ -230,19 +258,21 @@ const Row = memo(function Row({
     );
   }
   const { item } = row;
-  const full = "text" in item ? (item.kind === "assistant" ? readableText(item.text) : item.text) : "";
+  const full = "text" in item ? item.text : "";
   if (item.kind === "assistant" && /^\s*(?:-{3,}|\*{3,}|_{3,})?\s*$/.test(full)) return null;
   const clipped = maxChars !== undefined && full.length > maxChars ? `${bounded(full, maxChars).text.trimEnd()}…` : full;
   const rest =
     ("cut" in item && item.cut) || clipped !== full ? (
-      <Pointer theme={theme} label="Continues in the full chat" onOpen={onOpen} />
+      <Pointer theme={theme} label="Continues in the full chat" onOpen={onOpen} roomy={roomy} />
     ) : null;
   switch (item.kind) {
     case "user":
       return (
-        <View style={{ gap: space.xs }}>
+        <View style={{ gap: 2 }}>
+          {dense ? <Muted theme={theme} size={10} style={{ alignSelf: "flex-end" }}>YOU</Muted> : null}
           <View style={{ alignSelf: "flex-end", maxWidth: "92%", backgroundColor: colors.surface2, borderRadius: radius.md, paddingHorizontal: space.sm + 2, paddingVertical: space.xs + 2 }}>
-            <Text selectable style={{ color: colors.foreground, fontSize: roomy ? 15 : font.base, lineHeight: roomy ? 22 : 19 }}>
+            <Text selectable numberOfLines={dense ? 4 : undefined}
+              style={{ color: colors.foreground, fontSize: dense ? font.xs : roomy ? 15 : font.base, lineHeight: dense ? 14 : roomy ? 22 : 19 }}>
               {clipped}
             </Text>
           </View>
@@ -251,8 +281,19 @@ const Row = memo(function Row({
       );
     case "assistant":
       return (
-        <View style={{ gap: space.xs }}>
-          <AssistantText theme={theme} text={clipped} roomy={roomy} />
+        <View style={{ gap: 2 }}>
+          {dense ? <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+            <Icon name="MessageSquare" size={11} color={colors.foregroundMuted} />
+            <Muted theme={theme} size={10}>AGENT</Muted>
+          </View> : null}
+          <AssistantText
+            theme={theme}
+            text={clipped}
+            roomy={roomy}
+            dense={dense}
+            onCopy={onCopy && clipped === full && !item.cut ? onCopy : null}
+            onOpen={onOpen}
+          />
           {rest}
         </View>
       );
@@ -276,7 +317,7 @@ const Row = memo(function Row({
               {item.fromTitle ? `From ${item.fromTitle}` : "From another agent"}
             </Muted>
           </View>
-          <Text selectable numberOfLines={8} style={{ color: colors.foreground, fontSize: font.sm, lineHeight: font.sm * 1.45 }}>
+          <Text selectable numberOfLines={dense ? 3 : 8} style={{ color: colors.foreground, fontSize: dense ? font.xs : font.sm, lineHeight: dense ? 14 : font.sm * 1.45 }}>
             {clipped}
           </Text>
           {rest}
@@ -286,7 +327,7 @@ const Row = memo(function Row({
       return (
         <View style={{ flexDirection: "row", gap: space.xs + 2 }}>
           <Icon name="CircleAlert" size={12} color={colors.statusDanger} />
-          <Text selectable numberOfLines={6} style={{ flex: 1, color: colors.statusDanger, fontSize: font.xs, lineHeight: font.xs * 1.45 }}>
+          <Text selectable numberOfLines={dense ? 3 : 6} style={{ flex: 1, color: colors.statusDanger, fontSize: font.xs, lineHeight: font.xs * 1.35 }}>
             {clipped}
           </Text>
         </View>
@@ -302,10 +343,7 @@ const Row = memo(function Row({
   }
 });
 
-/**
- * The agent's last few items, newest at the bottom, read-only. It follows the
- * end while you are at the end, and stays where you scrolled to otherwise.
- */
+/** A dense, read-only view of the latest items with no internal scrolling. */
 export function AgentChat({
   theme,
   paseo,
@@ -329,127 +367,131 @@ export function AgentChat({
   still: boolean;
   /** Opens the agent's own chat; null where the host cannot. */
   onOpen: (() => void) | null;
-  /** Under a list row: the last few lines, no scroller of its own. */
+  /** Under a list row: the last few lines. */
   compact?: boolean;
   roomy?: boolean;
   style?: StyleProp<ViewStyle>;
   children?: ReactNode;
 }) {
   const chat = useChat(paseo, agentId, state, shown);
-  const allRows = useMemo(() => chatRows(chat.state.items), [chat.state.items]);
-  const rows = compact ? allRows.slice(-COMPACT_ROWS) : allRows;
-  const earlier = rows.length > 0 && (chat.state.hasOlder || rows.length < allRows.length);
+  const toast = useToast();
   const scroller = useRef<NativeScrollView>(null);
-  // Following the end, until scrolled away from it; see `followScroll`.
-  const follow = useRef(FOLLOWING);
-  const [away, setAway] = useState(false);
-  // The browser's scroll anchoring is off while following and on while reading; see `anchorScroll`.
-  const setFollow = useCallback((next: typeof FOLLOWING) => {
-    if (next.following !== follow.current.following) {
-      anchorScroll(scroller.current, !next.following);
-      setAway(!next.following);
-    }
-    follow.current = next;
-  }, []);
-  // Another agent's chat starts at its end.
-  useLayoutEffect(() => {
-    follow.current = { ...FOLLOWING, viewport: follow.current.viewport };
-    setAway(false);
-    anchorScroll(scroller.current, false);
-  }, [agentId]);
-  const jumpToLatest = () => {
-    const scroll = () => scroller.current?.scrollToEnd({ animated: true });
-    scroll();
-    requestAnimationFrame(scroll);
-  };
-  const onScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
-    setFollow(followScroll(follow.current, contentOffset.y, contentSize.height, layoutMeasurement.height));
-  }, [setFollow]);
-  const resized = useCallback((size: { content?: number; viewport?: number }) => {
-    const next = followResize(follow.current, size);
-    setFollow(next.follow);
-    if (next.toEnd) scroller.current?.scrollToEnd({ animated: false });
-  }, [setFollow]);
-  const onContentSizeChange = useCallback((_: number, height: number) => resized({ content: height }), [resized]);
-  const onLayout = useCallback((event: LayoutChangeEvent) => resized({ viewport: event.nativeEvent.layout.height }), [resized]);
+  const followLatest = useRef(true);
+  const copyCode = useCallback((text: string) => {
+    void copyText(text).then(() => toast.show("Code copied", { variant: "success" }))
+      .catch(() => toast.error("Could not copy the code"));
+  }, [toast]);
+  const textItems = useMemo(() => chat.state.items.filter((item) =>
+    item.kind === "user" || item.kind === "assistant" || item.kind === "message" || item.kind === "error"), [chat.state.items]);
+  const allRows = useMemo(() => chatRows(textItems), [textItems]);
+  const rows = compact ? allRows.slice(-COMPACT_ROWS) : allRows.slice(-PANEL_ROWS);
+  const earlier = rows.length > 0 && (chat.state.hasOlder || rows.length < allRows.length);
   const { colors } = theme;
   const lastKey = rows[rows.length - 1]?.key;
   const streamingKey =
     chat.live && chat.wanted && chat.state.open && !still && rows[rows.length - 1]?.kind === "item" ? lastKey : undefined;
 
-  let status: { text: string; tone: "muted" | "danger"; retry: boolean } | null = null;
+  const onScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
+    followLatest.current = contentSize.height - contentOffset.y - layoutMeasurement.height < 36;
+  }, []);
+  const onContentSizeChange = useCallback(() => {
+    if (followLatest.current) scroller.current?.scrollToEnd({ animated: false });
+  }, []);
+  const jumpToLatest = useCallback(() => {
+    followLatest.current = true;
+    requestAnimationFrame(() => scroller.current?.scrollToEnd({ animated: true }));
+  }, []);
+  useEffect(() => {
+    followLatest.current = true;
+    requestAnimationFrame(() => scroller.current?.scrollToEnd({ animated: false }));
+  }, [agentId]);
+
+  let status: { text: string; tone: "muted" | "danger"; retry: boolean; retryLabel?: string } | null = null;
   if (chat.phase === "loading" && rows.length === 0) status = { text: "Loading the chat", tone: "muted", retry: false };
-  else if (chat.phase === "error" && rows.length === 0) status = { text: "Could not load the chat", tone: "danger", retry: true };
+  else if (chat.phase === "error" && rows.length === 0) status = {
+    text: "Could not load the chat", tone: "danger", retry: true, retryLabel: "Load the chat again",
+  };
+  else if (chat.wanted && chat.connecting)
+    status = { text: "Connecting to live updates…", tone: "muted", retry: false };
   else if (chat.wanted && !chat.live && chat.phase !== "loading")
-    status = { text: "Not live: showing what was loaded", tone: "muted", retry: true };
+    status = { text: "Waiting for a live slot; retrying automatically", tone: "muted", retry: true, retryLabel: "Retry live connection" };
+  else if (rows.length === 0 && chat.state.items.length > 0)
+    status = { text: "No recent text. Open the full chat for activity.", tone: "muted", retry: false };
   else if (rows.length === 0) status = { text: "Nothing in the chat yet", tone: "muted", retry: false };
 
   const heading = (
     <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
-        <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: roomy ? 15 : 13, fontWeight: "600" }}>Recent conversation</Text>
-        {chat.live ? <Muted theme={theme} size={12}>Live</Muted> : null}
+      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>Recent chat</Text>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+        {chat.live ? <Muted theme={theme} size={12}>Live</Muted>
+          : chat.connecting ? <Muted theme={theme} size={12}>Connecting…</Muted> : null}
+        {!compact && onOpen ? <Button theme={theme} icon="MessageSquare" label="Open chat"
+          size={roomy ? "touch" : "sm"} variant="outline" onPress={onOpen} /> : null}
+      </View>
+    </View>
+  );
+  const statusLine = status ? (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+      <Text style={{ flex: 1, fontSize: font.xs, color: status.tone === "danger" ? colors.statusDanger : colors.foregroundMuted }}>
+        {status.text}
+      </Text>
+      {status.retry ? <IconButton theme={theme} icon="RefreshCw" label={status.retryLabel ?? "Load the chat again"}
+        onPress={chat.refresh} size={roomy ? 44 : 24} /> : null}
+    </View>
+  ) : null;
+  const renderRow = (row: ChatRow) => (
+    <View key={row.key} style={{ minWidth: 0 }}>
+      <Row
+        theme={theme}
+        row={row}
+        streaming={row.key === streamingKey}
+        onOpen={onOpen}
+        onCopy={copyCode}
+        maxChars={compact ? COMPACT_CHARS : PANEL_CHARS}
+        roomy={roomy}
+        dense
+      />
     </View>
   );
   const lines = (
     <>
       {children}
       {heading}
-      {earlier ? <Pointer theme={theme} label="Earlier messages are in the full chat" onOpen={onOpen} /> : null}
-      {rows.map((row) => (
-        <Row
-          key={row.key}
-          theme={theme}
-          row={row}
-          streaming={row.key === streamingKey}
-          onOpen={onOpen}
-          maxChars={compact ? COMPACT_CHARS : undefined}
-          roomy={roomy}
-        />
-      ))}
-      {status ? (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-          <Text
-            style={{ flex: 1, fontSize: font.xs, color: status.tone === "danger" ? colors.statusDanger : colors.foregroundMuted }}
-          >
-            {status.text}
-          </Text>
-          {status.retry ? <IconButton theme={theme} icon="RefreshCw" label="Load the chat again" onPress={chat.refresh} size={24} /> : null}
-        </View>
-      ) : null}
+      {earlier ? <Pointer theme={theme} label="Earlier messages are in the full chat" onOpen={onOpen} roomy={roomy} /> : null}
+      {rows.map(renderRow)}
+      {statusLine}
     </>
   );
   if (compact) {
     return (
-      <View accessibilityLabel="Recent chat, read-only" style={[{ gap: space.sm + 2, paddingVertical: space.sm }, style]}>
+      <View accessibilityLabel="Recent chat, latest messages" style={[{ gap: space.xs, paddingVertical: space.xs }, style]}>
         {lines}
       </View>
     );
   }
   return (
-    <View style={[{ minHeight: 0 }, style]}>
-      <ScrollView
-        ref={scroller}
-        style={{ flex: 1, minHeight: 0 }}
-        onScroll={onScroll}
-        scrollEventThrottle={100}
-        onContentSizeChange={onContentSizeChange}
-        onLayout={onLayout}
-        keyboardShouldPersistTaps="handled"
-        contentContainerStyle={{ gap: space.sm + 2, paddingTop: space.sm, paddingBottom: away ? space.xl * 3 : space.sm }}
-        accessibilityLabel="Recent chat, read-only"
-      >
-        {lines}
+    <View accessibilityLabel="Recent chat, latest messages" style={[{ minHeight: 0, flex: 1, gap: space.xs,
+      paddingTop: space.xs, paddingBottom: space.xs }, style]}>
+      {children}
+      {heading}
+      <ScrollView ref={scroller} style={{ flex: 1, minHeight: 0 }}
+        onScroll={onScroll} scrollEventThrottle={100} onContentSizeChange={onContentSizeChange}
+        keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}
+        contentContainerStyle={{ gap: space.xs, paddingBottom: space.xs }}
+        accessibilityLabel="Recent chat messages">
+        {earlier ? <Pointer theme={theme} label="Earlier messages are in the full chat" onOpen={onOpen} /> : null}
+        {rows.map(renderRow)}
+        {statusLine}
       </ScrollView>
-      {away && rows.length > 0 ? <Button theme={theme} size={roomy ? "touch" : "md"} variant="outline" hitSlop={12}
-        style={{ position: "absolute", right: 0, bottom: 0, left: 0, zIndex: 20, elevation: 20, backgroundColor: colors.surface0 }}
-        icon="ArrowDown" label="Jump to latest" accessibilityLabel="Jump to the latest message"
-        onPress={jumpToLatest} /> : null}
+      <Button theme={theme} size={roomy ? "touch" : "md"} variant="outline" icon="ArrowDown"
+        label="Go to bottom" accessibilityLabel="Go to the latest message"
+        style={{ alignSelf: "flex-end" }} onPress={jumpToLatest} />
     </View>
   );
 }
 
 /** The demo uses the same transcript rows as a real chat. */
 export function TranscriptPreview({ theme, items }: { theme: PluginTheme; items: readonly ChatItem[] }) {
-  return <>{chatRows(items).map((row) => <Row key={row.key} theme={theme} row={row} streaming={false} onOpen={null} roomy />)}</>;
+  return <>{chatRows(items).map((row) => <Row key={row.key} theme={theme} row={row} streaming={false} onOpen={null} onCopy={null} roomy dense={false} />)}</>;
 }

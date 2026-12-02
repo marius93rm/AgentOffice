@@ -2,6 +2,8 @@ import type { PaseoAgent, PaseoWorkspace } from "@getpaseo/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createDirectoryController,
+  fetchAgents,
+  fetchWorkspaces,
   type AgentUpdate,
   type DirectorySink,
 } from "../client/directory-controller";
@@ -23,12 +25,14 @@ function setup() {
     workspaces: [] as ReadonlyMap<string, PaseoWorkspace>[],
     phases: [] as string[],
     errors: [] as (string | null)[],
+    workspaceErrors: [] as (string | null)[],
   };
   const sink: DirectorySink = {
     agents: (agents) => seen.agents.push(agents),
     workspaces: (workspaces) => seen.workspaces.push(workspaces),
     phase: (phase) => seen.phases.push(phase),
     error: (error) => seen.errors.push(error),
+    workspaceError: (error) => seen.workspaceErrors.push(error),
     truncated: () => {},
   };
   const feed = createWorkspaceFeed(daemon.api, BACKSTOP_MS);
@@ -168,6 +172,23 @@ describe("directory controller", () => {
     expect([...agents().keys()]).toEqual(["a1"]);
   });
 
+  it("reports workspace failures independently and clears them after a successful reload", async () => {
+    const { daemon, controller, seen } = setup();
+    daemon.failNext("workspaces");
+    controller.start();
+    await settle();
+
+    expect(seen.phases.at(-1)).toBe("ready");
+    expect(seen.errors.at(-1)).toBeNull();
+    expect(seen.workspaceErrors.at(-1)).toBe("workspaces down");
+
+    controller.reload();
+    await settle();
+    expect(seen.phases.at(-1)).toBe("ready");
+    expect(seen.workspaceErrors.at(-1)).toBeNull();
+    controller.stop();
+  });
+
   it("lets go of everything on stop and reports nothing after", async () => {
     const { daemon, controller, seen } = setup();
     controller.start();
@@ -182,5 +203,51 @@ describe("directory controller", () => {
     daemon.emitAgent(upsert(agent("late")));
     await vi.advanceTimersByTimeAsync(BACKSTOP_MS);
     expect(seen.agents.length + seen.workspaces.length).toBe(count);
+  });
+});
+
+describe("directory pagination", () => {
+  it("rejects agent pages that omit or repeat a cursor", async () => {
+    const daemon = fakeDaemon();
+    vi.spyOn(daemon.api.agents, "list")
+      .mockResolvedValueOnce({ entries: [], pageInfo: { hasMore: true } })
+      .mockResolvedValueOnce({ entries: [], pageInfo: { hasMore: true, nextCursor: "same" } })
+      .mockResolvedValueOnce({ entries: [], pageInfo: { hasMore: true, nextCursor: "same" } });
+
+    await expect(fetchAgents(daemon.api)).rejects.toThrow("without a cursor");
+    await expect(fetchAgents(daemon.api)).rejects.toThrow("repeated a cursor");
+  });
+
+  it("returns a truncated agent directory at the page bound", async () => {
+    const daemon = fakeDaemon();
+    const list = vi.spyOn(daemon.api.agents, "list").mockImplementation(async (options) => ({
+      entries: [],
+      pageInfo: { hasMore: true, nextCursor: `after-${options.page.cursor ?? "first"}` },
+    }));
+
+    await expect(fetchAgents(daemon.api)).resolves.toMatchObject({ agents: new Map(), truncated: true });
+    expect(list).toHaveBeenCalledTimes(10);
+  });
+
+  it("rejects workspace pages that omit or repeat a cursor", async () => {
+    const daemon = fakeDaemon();
+    vi.spyOn(daemon.api.workspaces, "list")
+      .mockResolvedValueOnce({ entries: [], pageInfo: { hasMore: true } })
+      .mockResolvedValueOnce({ entries: [], pageInfo: { hasMore: true, nextCursor: "same" } })
+      .mockResolvedValueOnce({ entries: [], pageInfo: { hasMore: true, nextCursor: "same" } });
+
+    await expect(fetchWorkspaces(daemon.api)).rejects.toThrow("without a cursor");
+    await expect(fetchWorkspaces(daemon.api)).rejects.toThrow("repeated a cursor");
+  });
+
+  it("fails a workspace directory that exceeds its page bound", async () => {
+    const daemon = fakeDaemon();
+    const list = vi.spyOn(daemon.api.workspaces, "list").mockImplementation(async (options) => ({
+      entries: [],
+      pageInfo: { hasMore: true, nextCursor: `after-${options.page.cursor ?? "first"}` },
+    }));
+
+    await expect(fetchWorkspaces(daemon.api)).rejects.toThrow("exceeded 1000 pages");
+    expect(list).toHaveBeenCalledTimes(1_000);
   });
 });

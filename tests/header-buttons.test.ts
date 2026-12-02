@@ -1,9 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RESYNC_DEBOUNCE_MS, addCrewHeaderButtons, type HeaderButtonHost } from "../client/header-buttons";
+import type { DirectoryApi } from "../client/directory-controller";
 import { createWorkspaceFeed } from "../client/workspace-feed";
 import { fakeDaemon, workspace } from "./fake-daemon";
 
 const settle = () => vi.advanceTimersByTimeAsync(0);
+type WorkspacePage = Awaited<ReturnType<DirectoryApi["workspaces"]["list"]>>;
+
+function deferred<Value>() {
+  let resolve!: (value: Value) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<Value>((ok, fail) => {
+    resolve = ok;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+const page = (...ids: string[]) => ({
+  entries: ids.map((id) => workspace(id, id)),
+  pageInfo: { hasMore: false },
+});
 
 function setup() {
   const daemon = fakeDaemon();
@@ -57,6 +74,50 @@ describe("header buttons", () => {
     daemon.workspaces.set("ws-c", workspace("ws-c", "Gamma"));
     daemon.restore([...daemon.workspaceFeeds][0]);
     await vi.advanceTimersByTimeAsync(RESYNC_DEBOUNCE_MS);
+    expect([...buttons].sort()).toEqual(["ws-a", "ws-c"]);
+  });
+
+  it("uses an older successful sync when a newer overlapping sync fails", async () => {
+    const { daemon, buttons } = setup();
+    await settle();
+    const older = deferred<WorkspacePage>();
+    const newer = deferred<WorkspacePage>();
+    vi.spyOn(daemon.api.workspaces, "list")
+      .mockImplementationOnce(() => older.promise)
+      .mockImplementationOnce(() => newer.promise);
+
+    daemon.emitWorkspace(workspace("ws-b", "Beta"));
+    await vi.advanceTimersByTimeAsync(RESYNC_DEBOUNCE_MS);
+    daemon.emitWorkspace(workspace("ws-c", "Gamma"));
+    await vi.advanceTimersByTimeAsync(RESYNC_DEBOUNCE_MS);
+
+    newer.reject(new Error("temporary workspace failure"));
+    await settle();
+    older.resolve(page("ws-a", "ws-b"));
+    await settle();
+
+    expect([...buttons].sort()).toEqual(["ws-a", "ws-b"]);
+  });
+
+  it("does not let an older successful sync overwrite a newer successful sync", async () => {
+    const { daemon, buttons } = setup();
+    await settle();
+    const older = deferred<WorkspacePage>();
+    const newer = deferred<WorkspacePage>();
+    vi.spyOn(daemon.api.workspaces, "list")
+      .mockImplementationOnce(() => older.promise)
+      .mockImplementationOnce(() => newer.promise);
+
+    daemon.emitWorkspace(workspace("ws-b", "Beta"));
+    await vi.advanceTimersByTimeAsync(RESYNC_DEBOUNCE_MS);
+    daemon.emitWorkspace(workspace("ws-c", "Gamma"));
+    await vi.advanceTimersByTimeAsync(RESYNC_DEBOUNCE_MS);
+
+    newer.resolve(page("ws-a", "ws-c"));
+    await settle();
+    older.resolve(page("ws-a", "ws-b"));
+    await settle();
+
     expect([...buttons].sort()).toEqual(["ws-a", "ws-c"]);
   });
 

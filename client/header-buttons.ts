@@ -31,11 +31,20 @@ export function addCrewHeaderButtons(
 ): () => void {
   const buttons = new Map<string, Pick<PluginButtonRegistration, "remove">>();
   let disposed = false;
+  let request = 0;
+  let applied = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   async function sync(): Promise<void> {
-    const workspaces = await fetchWorkspaces(client.paseo);
-    if (disposed) return;
+    const run = ++request;
+    let workspaces: Awaited<ReturnType<typeof fetchWorkspaces>>;
+    try {
+      workspaces = await fetchWorkspaces(client.paseo);
+    } catch {
+      return;
+    }
+    if (disposed || run < applied) return;
+    applied = run;
     for (const [workspaceId, button] of buttons) {
       if (workspaces.has(workspaceId)) continue;
       button.remove();
@@ -78,6 +87,7 @@ export function addCrewHeaderButtons(
 
   return () => {
     disposed = true;
+    request += 1;
     if (timer) clearTimeout(timer);
     unsubscribe();
     releaseFeed();

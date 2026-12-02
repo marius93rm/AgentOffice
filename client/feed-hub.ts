@@ -53,7 +53,40 @@ interface Holder<Update> {
 interface Entry<Update> {
   holders: Set<Holder<Update>>;
   stop: () => void;
-  ready: Promise<unknown>;
+  readiness: Readiness;
+}
+
+interface Readiness {
+  promise: Promise<unknown>;
+  resolve(value: unknown): void;
+  reject(error: unknown): void;
+}
+
+function createReadiness(): Readiness {
+  let resolvePromise!: (value: unknown) => void;
+  let rejectPromise!: (error: unknown) => void;
+  let settled = false;
+  const promise = new Promise<unknown>((resolve, reject) => {
+    resolvePromise = resolve;
+    rejectPromise = reject;
+  });
+  // A revoked lease may not have attached its handler yet. Keep the hub's
+  // internal rejection from becoming unhandled while preserving the promise
+  // result for every consumer.
+  void promise.catch(() => {});
+  return {
+    promise,
+    resolve(value) {
+      if (settled) return;
+      settled = true;
+      resolvePromise(value);
+    },
+    reject(error) {
+      if (settled) return;
+      settled = true;
+      rejectPromise(error);
+    },
+  };
 }
 
 interface Slot<Update> {
@@ -109,17 +142,34 @@ export function createFeedHub<Update extends { event: { type: string } }>(
   };
 
   /** Opens the daemon subscription for an agent and fans its updates out to `holders`. Null if it cannot be opened. */
-  const connect = (agentId: string, holders: Set<Holder<Update>>): Entry<Update> | null => {
+  const connect = (
+    agentId: string,
+    holders: Set<Holder<Update>>,
+    readiness = createReadiness(),
+  ): Entry<Update> | null => {
     try {
+      let connected: Entry<Update> | null = null;
       const subscription = source.subscribe(agentId, (update) => {
         const current = open.get(agentId);
-        if (!current || current.holders !== holders) return;
+        if (!connected || current !== connected) return;
         // An error means the SDK has already released the subscription.
-        if (update.event.type === "error") open.delete(agentId);
+        if (update.event.type === "error") {
+          open.delete(agentId);
+          connected.readiness.reject(new Error("Timeline subscription failed before readiness"));
+        }
         for (const holder of [...holders]) holder.handler(update);
       });
-      const entry = { holders, stop: () => subscription.stop(), ready: subscription.ready };
+      const entry: Entry<Update> = { holders, stop: () => subscription.stop(), readiness };
+      connected = entry;
       open.set(agentId, entry);
+      void subscription.ready.then(
+        (value) => {
+          if (open.get(agentId) === entry) entry.readiness.resolve(value);
+        },
+        (error) => {
+          if (open.get(agentId) === entry) entry.readiness.reject(error);
+        },
+      );
       return entry;
     } catch {
       return null;
@@ -142,10 +192,12 @@ export function createFeedHub<Update extends { event: { type: string } }>(
         if (victim) {
           if (entry) {
             victim.entry.holders.clear();
+            victim.entry.readiness.reject(new Error("Feed lease revoked"));
             victim.holder.claim.onRevoked();
-          } else if (!connect(victim.agentId, victim.entry.holders)) {
+          } else if (!connect(victim.agentId, victim.entry.holders, victim.entry.readiness)) {
             // The newcomer could not be opened and neither could the slot it was given: its holder loses it after all.
             victim.entry.holders.clear();
+            victim.entry.readiness.reject(new Error("Feed lease revoked"));
             victim.holder.claim.onRevoked();
           }
         }
@@ -156,7 +208,7 @@ export function createFeedHub<Update extends { event: { type: string } }>(
       mine.holders.add(holder);
       let released = false;
       return {
-        ready: mine.ready,
+        ready: mine.readiness.promise,
         release() {
           if (released) return;
           released = true;
@@ -166,6 +218,7 @@ export function createFeedHub<Update extends { event: { type: string } }>(
           if (mine.holders.size > 0 || !current || current.holders !== mine.holders) return;
           open.delete(agentId);
           current.stop();
+          current.readiness.reject(new Error("Feed lease released before readiness"));
         },
       };
     },

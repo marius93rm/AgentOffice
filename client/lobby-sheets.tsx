@@ -186,7 +186,7 @@ function Choices<Value extends keyof typeof captions>({ theme, label, values, se
 type EnvironmentSettings = Pick<LobbyPreferences, "lighting" | "ambient" | "effects" | "pet">;
 const ENVIRONMENT_SWITCHES = { ambient: "Idle activities", effects: "Lighting and completion effects", pet: "Office cat" } as const;
 
-export function OfficeSettings({ theme, motion, setMotion, room, initial, saveRoom, writable, error, onRooms, onDemo, environment, onEnvironment }: {
+export function OfficeSettings({ theme, motion, setMotion, room, initial, saveRoom, writable, error, onRetrySettings, onRooms, onDemo, environment, onEnvironment }: {
   theme: PluginTheme;
   motion: MotionMode;
   setMotion: (mode: MotionMode) => void;
@@ -195,6 +195,7 @@ export function OfficeSettings({ theme, motion, setMotion, room, initial, saveRo
   saveRoom: (settings: RoomSetting) => Promise<boolean>;
   writable: boolean;
   error: string | null;
+  onRetrySettings?: () => void;
   onRooms: () => void;
   onDemo: () => void;
   environment: EnvironmentSettings;
@@ -231,6 +232,10 @@ export function OfficeSettings({ theme, motion, setMotion, room, initial, saveRo
             onPress={() => onEnvironment({ [key]: !environment[key] })} />
         ))}
       </View>
+      {error ? <View style={{ gap: space.xs }}>
+        <Muted theme={theme} size={13}>{error}</Muted>
+        {onRetrySettings ? <Button theme={theme} size="touch" variant="outline" label="Retry settings" onPress={onRetrySettings} /> : null}
+      </View> : null}
       {room ? (
         <View style={{ gap: space.md, borderTopWidth: 1, borderColor: colors.border, paddingTop: space.md }}>
           <View style={{ gap: space.xs }}>
@@ -290,7 +295,6 @@ export function OfficeSettings({ theme, motion, setMotion, room, initial, saveRo
               }} />
             </>
           ) : null}
-          {error ? <Muted theme={theme} size={13}>{error}</Muted> : null}
           <Button theme={theme} size="touch" variant="default" label={saving ? "Saving…" : "Save room"} disabled={!dirty || saving || !writable}
             onPress={() => void save()} />
         </View>

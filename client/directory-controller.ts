@@ -3,6 +3,7 @@ import type { FeedSubscription, WorkspaceFeed } from "./workspace-feed";
 
 const PAGE_LIMIT = 200;
 const MAX_PAGES = 10;
+const MAX_WORKSPACE_PAGES = 1_000;
 /**
  * The list subscription carries every change while the connection holds, and
  * says when it has been restored after a break: that is when updates can have
@@ -46,6 +47,7 @@ export interface DirectorySink {
   workspaces(workspaces: ReadonlyMap<string, PaseoWorkspace>): void;
   phase(phase: "loading" | "ready" | "error"): void;
   error(error: string | null): void;
+  workspaceError?(error: string | null): void;
   truncated(truncated: boolean): void;
 }
 
@@ -72,6 +74,7 @@ export async function fetchAgents(
 ): Promise<{ agents: Map<string, PaseoAgent>; truncated: boolean }> {
   const agents = new Map<string, PaseoAgent>();
   let cursor: string | undefined;
+  const seen = new Set<string>();
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const result = await api.agents.list({
       filter: { includeArchived: false },
@@ -79,8 +82,12 @@ export async function fetchAgents(
       page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
     });
     for (const entry of result.entries) agents.set(entry.agent.id, entry.agent);
-    if (!result.pageInfo.hasMore || !result.pageInfo.nextCursor) return { agents, truncated: false };
-    cursor = result.pageInfo.nextCursor;
+    if (!result.pageInfo.hasMore) return { agents, truncated: false };
+    const next = result.pageInfo.nextCursor;
+    if (!next) throw new Error("Agent pagination indicated more results without a cursor");
+    if (seen.has(next)) throw new Error("Agent pagination repeated a cursor");
+    seen.add(next);
+    cursor = next;
   }
   return { agents, truncated: true };
 }
@@ -88,15 +95,20 @@ export async function fetchAgents(
 export async function fetchWorkspaces(api: DirectoryApi): Promise<Map<string, PaseoWorkspace>> {
   const workspaces = new Map<string, PaseoWorkspace>();
   let cursor: string | undefined;
-  for (let page = 0; page < MAX_PAGES; page += 1) {
+  const seen = new Set<string>();
+  for (let page = 0; page < MAX_WORKSPACE_PAGES; page += 1) {
     const result = await api.workspaces.list({
       page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
     });
     for (const workspace of result.entries) workspaces.set(workspace.id, workspace);
-    if (!result.pageInfo.hasMore || !result.pageInfo.nextCursor) break;
-    cursor = result.pageInfo.nextCursor;
+    const next = result.pageInfo.nextCursor;
+    if (!result.pageInfo.hasMore) return workspaces;
+    if (!next) throw new Error("Workspace pagination indicated more results without a cursor");
+    if (seen.has(next)) throw new Error("Workspace pagination repeated a cursor");
+    seen.add(next);
+    cursor = next;
   }
-  return workspaces;
+  throw new Error(`Workspace pagination exceeded ${MAX_WORKSPACE_PAGES} pages`);
 }
 
 /**
@@ -149,12 +161,11 @@ export function createDirectoryController(
 
   const load = (full: boolean) => {
     const run = ++generation;
-    const workspaceRun = full ? ++workspaceGeneration : workspaceGeneration;
+    const workspaceRun = full ? ++workspaceGeneration : null;
     const changed = new Map<string, PaseoAgent | null>();
     pendingAgents = changed;
-    void (async () => {
-      try {
-        const [loaded, loadedWorkspaces] = await Promise.all([fetchAgents(api), full ? fetchWorkspaces(api) : null]);
+    void fetchAgents(api)
+      .then((loaded) => {
         if (run !== generation || !alive) return;
         for (const [id, update] of changed) {
           if (update) loaded.agents.set(id, update);
@@ -163,18 +174,29 @@ export function createDirectoryController(
         showAgents(keepKnown(agents, loaded.agents));
         sink.truncated(loaded.truncated);
         if (full) {
-          if (loadedWorkspaces && workspaceRun === workspaceGeneration) showWorkspaces(loadedWorkspaces);
           sink.error(null);
           showPhase("ready");
         }
-      } catch (cause) {
+      })
+      .catch((cause) => {
         if (run !== generation || !alive || !full) return;
         sink.error(message(cause));
         showPhase(phase === "ready" ? "ready" : "error");
-      } finally {
+      })
+      .finally(() => {
         if (pendingAgents === changed) pendingAgents = null;
-      }
-    })();
+      });
+    if (full && workspaceRun !== null) {
+      void fetchWorkspaces(api)
+        .then((loaded) => {
+          if (!alive || workspaceRun !== workspaceGeneration) return;
+          showWorkspaces(loaded);
+          sink.workspaceError?.(null);
+        })
+        .catch((cause) => {
+          if (alive && workspaceRun === workspaceGeneration) sink.workspaceError?.(message(cause));
+        });
+    }
   };
   const reload = () => load(true);
 
@@ -185,9 +207,14 @@ export function createDirectoryController(
       const run = ++workspaceGeneration;
       void fetchWorkspaces(api)
         .then((loaded) => {
-          if (alive && workspaceGeneration === run) showWorkspaces(loaded);
+          if (alive && workspaceGeneration === run) {
+            showWorkspaces(loaded);
+            sink.workspaceError?.(null);
+          }
         })
-        .catch(() => {});
+        .catch((cause) => {
+          if (alive && workspaceGeneration === run) sink.workspaceError?.(message(cause));
+        });
     }, debounceMs);
   };
 

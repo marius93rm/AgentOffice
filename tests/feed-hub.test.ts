@@ -29,6 +29,16 @@ function fakeDaemon(failFor: readonly string[] = []) {
   return { source, emit, opened, stopped, live };
 }
 
+function deferred<Value>() {
+  let resolve!: (value: Value) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<Value>((ok, fail) => {
+    resolve = ok;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
 describe("createFeedHub", () => {
   it("opens one subscription for two views watching the same agent, and closes it when both leave", () => {
     const daemon = fakeDaemon();
@@ -254,6 +264,77 @@ describe("a slot taken for a subscription that cannot be opened", () => {
     expect(two.acquire("z", () => {}, { view: {}, rank: 0, onRevoked() {} })).toBeNull();
     expect(revoked).toEqual(["y"]);
     expect(two.size()).toBe(1);
+  });
+
+  it("keeps a pending lease's readiness tied to its reopened subscription", async () => {
+    const daemon = fakeDaemon();
+    const firstBReady = deferred<string>();
+    let bAttempts = 0;
+    const source: TimelineSource<Update> = {
+      subscribe(agentId, handler) {
+        if (agentId === "broken") throw new Error("gone");
+        if (agentId === "b") {
+          bAttempts += 1;
+          return {
+            ready: bAttempts === 1 ? firstBReady.promise : Promise.resolve("reopened"),
+            stop() {},
+          };
+        }
+        return daemon.source.subscribe(agentId, handler);
+      },
+    };
+    const hub = createFeedHub(source, 2);
+    const owner = {};
+    const a = hub.acquire("a", () => {}, { view: owner, rank: 0, onRevoked() {} });
+    const b = hub.acquire("b", () => {}, { view: owner, rank: 1, onRevoked() {} });
+
+    expect(hub.acquire("broken", () => {}, { view: {}, rank: 0, onRevoked() {} })).toBeNull();
+    await expect(b?.ready).resolves.toBe("reopened");
+    firstBReady.reject(new Error("the stopped subscription never became ready"));
+    await Promise.resolve();
+
+    expect(hub.size()).toBe(2);
+    b?.release();
+    a?.release();
+    expect(hub.size()).toBe(0);
+  });
+});
+
+describe("pending readiness", () => {
+  it("rejects readiness when the daemon errors before becoming live", async () => {
+    const daemon = fakeDaemon();
+    const hub = createFeedHub(daemon.source);
+    const lease = hub.acquire("a", () => {});
+
+    daemon.emit("a", "error");
+    await expect(lease?.ready).rejects.toThrow("failed before readiness");
+    expect(hub.size()).toBe(0);
+  });
+
+  it("rejects a pending lease when another view takes its slot", async () => {
+    const daemon = fakeDaemon();
+    const pending = deferred<void>();
+    const source: TimelineSource<Update> = {
+      subscribe(agentId, handler) {
+        if (agentId === "b") return { ready: pending.promise, stop() {} };
+        return daemon.source.subscribe(agentId, handler);
+      },
+    };
+    const hub = createFeedHub(source, 2);
+    const owner = {};
+    const revoked: string[] = [];
+    const a = hub.acquire("a", () => {}, { view: owner, rank: 0, onRevoked() {} });
+    const b = hub.acquire("b", () => {}, { view: owner, rank: 1, onRevoked: () => revoked.push("b") });
+    const c = hub.acquire("c", () => {}, { view: {}, rank: 0, onRevoked() {} });
+
+    expect(c).not.toBeNull();
+    expect(revoked).toEqual(["b"]);
+    await expect(b?.ready).rejects.toThrow("revoked");
+    await c?.ready;
+    pending.reject(new Error("the stopped subscription never became ready"));
+    a?.release();
+    c?.release();
+    expect(hub.size()).toBe(0);
   });
 });
 

@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import type { PaseoAgent, PaseoApi, PaseoRequest, PaseoResponse } from "./paseo-types";
-import { useCallback, useRef, useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
 import { AgentChat } from "./chat";
 import { activityAt, displayModel, displayTitle, roleOf, STATE_LABEL, type CrewNode } from "./model";
@@ -13,14 +13,15 @@ import { Button, IconButton, Muted, font, pressStyle, radius, space, stateColor 
 
 export type Dialog =
   | { kind: "message"; agent: PaseoAgent }
+  | { kind: "heartbeat"; agent: PaseoAgent }
   | { kind: "archive"; agent: PaseoAgent }
   | { kind: "permission"; agent: PaseoAgent; requestId: string };
 
 export interface AgentActions {
   dialog: Dialog | null;
   setDialog: (dialog: Dialog | null) => void;
-  draft: string;
-  setDraft: (draft: string) => void;
+  getDraft: (agentId: string) => string;
+  saveDraft: (agentId: string, draft: string) => void;
   busy: boolean;
   run: (label: string, action: () => Promise<unknown>) => Promise<boolean>;
   respond: (agent: PaseoAgent, requestId: string, response: PaseoResponse, label: string) => Promise<boolean>;
@@ -30,12 +31,13 @@ export interface AgentActions {
 export function useAgentActions(paseo: PaseoApi): AgentActions {
   const toast = useToast();
   const [dialog, setDialog] = useState<Dialog | null>(null);
-  const [drafts, setDrafts] = useState<ReadonlyMap<string, string>>(() => new Map());
-  const messageId = dialog?.kind === "message" ? dialog.agent.id : null;
-  const draft = messageId ? drafts.get(messageId) ?? "" : "";
-  const setDraft = (text: string) => {
-    if (messageId) setDrafts((current) => new Map(current).set(messageId, text));
-  };
+  // Draft keystrokes must not redraw CrewView and its office scene.
+  const drafts = useRef(new Map<string, string>());
+  const getDraft = useCallback((agentId: string) => drafts.current.get(agentId) ?? "", []);
+  const saveDraft = useCallback((agentId: string, text: string) => {
+    if (text) drafts.current.set(agentId, text);
+    else drafts.current.delete(agentId);
+  }, []);
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
 
@@ -48,12 +50,6 @@ export function useAgentActions(paseo: PaseoApi): AgentActions {
         await action();
         toast.show(label, { variant: "success" });
         setDialog((current) => current === dialog ? null : current);
-        if (messageId) setDrafts((current) => {
-          if (current.get(messageId) !== draft) return current;
-          const next = new Map(current);
-          next.delete(messageId);
-          return next;
-        });
         return true;
       } catch (cause) {
         toast.error(cause instanceof Error ? cause.message : String(cause));
@@ -63,7 +59,7 @@ export function useAgentActions(paseo: PaseoApi): AgentActions {
         setBusy(false);
       }
     },
-    [toast, dialog, draft, messageId],
+    [toast, dialog],
   );
 
   const respond = useCallback(
@@ -72,7 +68,8 @@ export function useAgentActions(paseo: PaseoApi): AgentActions {
     [paseo, run],
   );
 
-  return { dialog, setDialog, draft, setDraft, busy, run, respond };
+  return useMemo(() => ({ dialog, setDialog, getDraft, saveDraft, busy, run, respond }),
+    [dialog, getDraft, saveDraft, busy, run, respond]);
 }
 
 /** The agent's status, next action and recent conversation. */
@@ -87,6 +84,7 @@ export function Detail({
   now,
   title,
   onClose,
+  onHeartbeat,
   closeIcon = "X",
   closeLabel = "Close details",
   canOpen,
@@ -98,6 +96,9 @@ export function Detail({
   busy,
   touch = false,
   privateMode = false,
+  privacyNotice,
+  onRetryPrivacySettings,
+  onOpenPrivacySettings,
   children,
   compact,
   style,
@@ -115,6 +116,7 @@ export function Detail({
   /** True draws the state, title and model; the list's own row already does. */
   title: boolean;
   onClose?: () => void;
+  onHeartbeat?: () => void;
   closeIcon?: string;
   closeLabel?: string;
   canOpen: boolean;
@@ -126,6 +128,9 @@ export function Detail({
   busy: boolean;
   touch?: boolean;
   privateMode?: boolean;
+  privacyNotice?: string;
+  onRetryPrivacySettings?: () => void;
+  onOpenPrivacySettings?: () => void;
   children?: React.ReactNode;
   /** Under a list row: the chat shows its last few lines without a scroller of its own. */
   compact?: boolean;
@@ -180,6 +185,15 @@ export function Detail({
       {children}
     </>
   );
+  const privacyStatus = (
+    <View style={{ gap: space.xs }}>
+      <Muted theme={theme}>{privacyNotice ?? "Chat hidden by Privacy Mode."}</Muted>
+      {onRetryPrivacySettings ? <Button theme={theme} size={touch ? "touch" : "sm"} variant="outline"
+        label="Reload privacy settings" onPress={onRetryPrivacySettings} /> : null}
+      {onOpenPrivacySettings ? <Button theme={theme} size={touch ? "touch" : "sm"} variant="outline"
+        label="Review Privacy Mode" onPress={onOpenPrivacySettings} /> : null}
+    </View>
+  );
   return (
     <View style={[{ gap: space.sm, minHeight: 0 }, style]}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
@@ -199,12 +213,15 @@ export function Detail({
       {primary ? <Button theme={theme} size={touch ? "touch" : "sm"} variant="default" disabled={busy}
         accessibilityLabel={first ? `${primary.label}, ${requestTitle(first)}` : undefined}
         style={touch ? undefined : { alignSelf: "flex-start" }} {...primary} /> : null}
+      {!compact && !privateMode && agent.status !== "closed" && onHeartbeat ? <Button theme={theme} size={touch ? "touch" : "sm"}
+        variant="outline" icon="Clock" label="Set heartbeat" disabled={busy}
+        style={touch ? undefined : { alignSelf: "flex-start" }} onPress={onHeartbeat} /> : null}
       {privateMode ? compact ? (
-        <View style={{ gap: space.sm }}>{more}<Muted theme={theme}>Chat hidden by Privacy Mode.</Muted></View>
+        <View style={{ gap: space.sm }}>{more}{privacyStatus}</View>
       ) : (
-        <ScrollView style={chatStyle} contentContainerStyle={{ gap: space.sm }}>
-          {more}<Muted theme={theme}>Chat hidden by Privacy Mode.</Muted>
-        </ScrollView>
+      <View style={[chatStyle, { gap: space.sm }]}>
+          {more}{privacyStatus}
+      </View>
       ) : <AgentChat
         theme={theme}
         paseo={paseo}
@@ -254,6 +271,7 @@ export function dialogRequest(dialog: Dialog | null, agents: ReadonlyMap<string,
 
 export function agentDialogTitle(dialog: Dialog, agents: ReadonlyMap<string, PaseoAgent>): string {
   if (dialog.kind === "message") return "Message agent";
+  if (dialog.kind === "heartbeat") return "Set heartbeat";
   if (dialog.kind === "archive") return "Archive agent";
   const request = dialogRequest(dialog, agents);
   return request && isQuestion(request) ? "Answer question" : "Review permission";
@@ -271,37 +289,18 @@ export function AgentDialogContent({
   onResponded: (agentId: string, requestId: string) => void;
 }) {
   const { colors } = theme;
-  const { dialog, setDialog, draft, setDraft, busy, run, respond } = actions;
+  const { dialog, setDialog, busy, run, respond } = actions;
   if (!dialog) return null;
-  const back = <Button theme={theme} size="touch" variant="ghost" label="Back" disabled={busy} onPress={() => setDialog(null)} />;
+  const back = <Button theme={theme} size="touch" variant="ghost" icon="ArrowLeft" label="Back" disabled={busy} onPress={() => setDialog(null)} />;
   const agentName = <Muted theme={theme} size={13}>{displayTitle(dialog.agent)}</Muted>;
-  if (dialog.kind === "message") return (
-    <>
-      {agentName}
-      <TextInput
-        accessibilityLabel="Message"
-        value={draft}
-        onChangeText={setDraft}
-        editable={!busy}
-        multiline
-        placeholder="What should it know or do next?"
-        placeholderTextColor={colors.foregroundMuted}
-        style={{
-          minHeight: 96, padding: space.md, borderRadius: radius.md, borderWidth: 1,
-          borderColor: colors.border, color: colors.foreground, fontSize: 16, textAlignVertical: "top",
-        }}
-      />
-      <Button theme={theme} size="touch" variant="default" label="Send message" disabled={busy || !draft.trim()}
-        onPress={() => void run("Message sent", () => paseo.agents.ref(dialog.agent.id).send(draft.trim()))} />
-      {back}
-    </>
-  );
+  if (dialog.kind === "message") return <MessageAgentComposer theme={theme} paseo={paseo} agent={dialog.agent} actions={actions} />;
+  if (dialog.kind === "heartbeat") return <HeartbeatComposer theme={theme} paseo={paseo} agent={dialog.agent} actions={actions} />;
   if (dialog.kind === "archive") return (
     <>
       <Text style={{ color: colors.foreground, fontSize: 15, lineHeight: 22 }}>
         Archive “{displayTitle(dialog.agent)}”? Its chat stays in History. Children keep running.
       </Text>
-      <Button theme={theme} size="touch" variant="destructive" label="Archive" disabled={busy}
+      <Button theme={theme} size="touch" variant="destructive" icon="Archive" label="Archive" disabled={busy}
         onPress={() => void run("Archived", () => paseo.agents.ref(dialog.agent.id).archive())} />
       {back}
     </>
@@ -323,7 +322,7 @@ export function AgentDialogContent({
         ) : (
           <>
             <Muted theme={theme} size={14}>Continue in the agent’s chat to answer this question.</Muted>
-            {onOpen ? <Button theme={theme} size="touch" variant="default" label="Open agent chat" onPress={onOpen} /> : null}
+            {onOpen ? <Button theme={theme} size="touch" variant="default" icon="MessageSquare" label="Open agent chat" onPress={onOpen} /> : null}
           </>
         )}
         {back}
@@ -335,6 +334,105 @@ export function AgentDialogContent({
     onSubmit={(response) => void submit(response, response.behavior === "allow" ? "Allowed" : "Denied")}
     onBack={() => setDialog(null)} />;
 }
+
+/** Local state keeps each keystroke out of the expensive office and directory tree. */
+const MessageAgentComposer = memo(function MessageAgentComposer({
+  theme, paseo, agent, actions,
+}: {
+  theme: PluginTheme;
+  paseo: PaseoApi;
+  agent: PaseoAgent;
+  actions: AgentActions;
+}) {
+  const { colors } = theme;
+  const { busy, run, getDraft, saveDraft, setDialog } = actions;
+  const [draft, setLocalDraft] = useState(() => getDraft(agent.id));
+  const onChangeText = useCallback((text: string) => {
+    setLocalDraft(text);
+    saveDraft(agent.id, text);
+  }, [agent.id, saveDraft]);
+  const send = useCallback(() => {
+    const message = draft.trim();
+    if (!message) return;
+    void run("Message sent", async () => {
+      await paseo.agents.ref(agent.id).send(message);
+      saveDraft(agent.id, "");
+    });
+  }, [agent.id, draft, paseo, run, saveDraft]);
+  return (
+    <>
+      <Muted theme={theme} size={13}>{displayTitle(agent)}</Muted>
+      <TextInput
+        accessibilityLabel="Message"
+        value={draft}
+        onChangeText={onChangeText}
+        editable={!busy}
+        multiline
+        placeholder="What should it know or do next?"
+        placeholderTextColor={colors.foregroundMuted}
+        style={{
+          minHeight: 96, padding: space.md, borderRadius: radius.md, borderWidth: 1,
+          borderColor: colors.border, color: colors.foreground, fontSize: 16, textAlignVertical: "top",
+        }}
+      />
+      <Button theme={theme} size="touch" variant="default" icon="Send" label="Send message" disabled={busy || !draft.trim()}
+        onPress={send} />
+      <Button theme={theme} size="touch" variant="ghost" icon="ArrowLeft" label="Back" disabled={busy} onPress={() => setDialog(null)} />
+    </>
+  );
+});
+
+/** Paseo creates a heartbeat through the target agent's own tools, so this form asks it to do that. */
+const HeartbeatComposer = memo(function HeartbeatComposer({
+  theme, paseo, agent, actions,
+}: {
+  theme: PluginTheme;
+  paseo: PaseoApi;
+  agent: PaseoAgent;
+  actions: AgentActions;
+}) {
+  const { colors } = theme;
+  const { busy, run, setDialog } = actions;
+  const [cadence, setCadence] = useState("");
+  const [task, setTask] = useState("");
+  const [stopCondition, setStopCondition] = useState("");
+  const submit = useCallback(() => {
+    const interval = cadence.trim();
+    const work = task.trim();
+    if (!interval || !work) return;
+    const stop = stopCondition.trim() || "the task is complete or I ask you to stop";
+    const prompt = [
+      "Create a Paseo heartbeat for yourself now using your create_heartbeat tool.",
+      `Cadence: ${interval}.`,
+      `At each run: ${work}`,
+      `Stop and delete this heartbeat when: ${stop}.`,
+      "Confirm whether it was created and summarize its cadence and stop condition. If the heartbeat tool is unavailable, tell me instead of claiming it was set.",
+    ].join("\n");
+    void run("Heartbeat setup requested", () => paseo.agents.ref(agent.id).send(prompt));
+  }, [agent.id, cadence, paseo, run, stopCondition, task]);
+  const inputStyle = {
+    minHeight: 44, padding: space.md, borderRadius: radius.md, borderWidth: 1,
+    borderColor: colors.border, color: colors.foreground, fontSize: 14,
+  } as const;
+  return (
+    <>
+      <Muted theme={theme} size={13}>{displayTitle(agent)}</Muted>
+      <Muted theme={theme} size={12}>Asks the agent to create this with Paseo’s heartbeat tool.</Muted>
+      <TextInput accessibilityLabel="Heartbeat frequency" value={cadence} onChangeText={setCadence}
+        placeholder="Frequency · e.g. every 15 minutes" placeholderTextColor={colors.foregroundMuted}
+        autoCorrect={false} style={inputStyle} />
+      <TextInput accessibilityLabel="Heartbeat task" value={task} onChangeText={setTask}
+        placeholder="What should it do each time?" placeholderTextColor={colors.foregroundMuted}
+        multiline style={[inputStyle, { minHeight: 88, textAlignVertical: "top" }]} />
+      <TextInput accessibilityLabel="Heartbeat stop condition" value={stopCondition} onChangeText={setStopCondition}
+        placeholder="Stop when… (optional)" placeholderTextColor={colors.foregroundMuted}
+        multiline style={[inputStyle, { minHeight: 64, textAlignVertical: "top" }]} />
+      <Button theme={theme} size="touch" variant="default" icon="Clock" label="Set heartbeat"
+        disabled={busy || !cadence.trim() || !task.trim()} onPress={submit} />
+      <Button theme={theme} size="touch" variant="ghost" icon="ArrowLeft" label="Back" disabled={busy} onPress={() => setDialog(null)} />
+    </>
+  );
+});
 
 function PermissionReview({ theme, request, agentName, platform, busy, onSubmit, onBack }: {
   theme: PluginTheme;

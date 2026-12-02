@@ -108,11 +108,17 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
   const settings = useSettings(lobbyPreferences);
   const avatars = useAvatars();
   const preferences = settings.status === "ready" ? settings.values : DEFAULT_PREFERENCES;
+  const privacyEnabled = settings.status === "ready" && settings.values.privacy;
+  const privacyNotice = settings.status === "loading" ? "Checking privacy settings. Chat is hidden until they load."
+    : settings.status === "ready" ? "Chat hidden by Privacy Mode."
+    : "Privacy settings are unavailable, so chat stays hidden.";
+  const reloadSettings = useCallback(() => { void settings.reload(); }, [settings.reload]);
   const [size, setSize] = useState({ view: 0, height: 0, scene: 0, column: 0 });
   // Sizes picked by hand are kept on this device, for a panel and for the surface apart, since one is
   // narrow and the other wide: the office's zoom, and the dock's width beside it and height under it.
   const place = inPanel ? "panel" : "surface";
   const zoomKey = `zoom.${place}`;
+  const modeKey = `mode.${place}`;
   const motionKey = `motion.${place}`;
   const [zoom, setZoomState] = useState(() => readSize(recall(zoomKey)));
   const setZoom = useCallback(
@@ -151,13 +157,20 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
   const motionMode = preferences.motion ?? (legacyMotion === "off" ? "off" : "system");
   const officeStill = motionMode === "off" || (motionMode === "system" && reducedMotion);
   const touch = layout.platform !== "web" || (size.view > 0 ? size.view < 600 : layout.compact);
-  const [mode, setMode] = useState<Mode>("office");
+  const [mode, setModeState] = useState<Mode>(() => recall(modeKey) === "list" ? "list" : "office");
+  const setMode = useCallback((next: Mode) => {
+    setModeState(next);
+    remember(modeKey, next);
+  }, [modeKey]);
   const [search, setSearch] = useState({ text: "", privateMode });
   const query = search.privateMode === privateMode ? search.text : "";
   const setQuery = (text: string) => setSearch({ text, privateMode });
   const [filter, setFilter] = useState<Filter>("all");
   const [selected, setSelected] = useState<string | null>(null);
   const [sheet, setSheet] = useState<Sheet | null>(null);
+  const openPrivacySettings = useCallback(() => {
+    setSheet((current) => ({ kind: "privacy", back: current ?? undefined }));
+  }, []);
   const previousRoom = useRef<string | null>(homeScope);
   const [queueAcrossRooms, setQueueAcrossRooms] = useState(false);
   const [nextRequests, setNextRequests] = useState<readonly string[] | null>(null);
@@ -464,6 +477,7 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
               closeLabel: closedList ? "Back to the closed agents" : "Close details",
             }
           : {})}
+        onHeartbeat={() => setDialog({ kind: "heartbeat", agent: node.agent })}
         canOpen={Boolean(navigation)}
         onOpen={() => openAgent(node.agent)}
         onMessage={() => setDialog({ kind: "message", agent: node.agent })}
@@ -474,6 +488,9 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
         compact={!place.dock && !place.sheet}
         touch={place.sheet}
         privateMode={privateMode}
+        privacyNotice={privacyNotice}
+        onRetryPrivacySettings={settings.status === "ready" ? undefined : reloadSettings}
+        onOpenPrivacySettings={privacyEnabled ? openPrivacySettings : undefined}
         style={place.style}
         // In the dock the chat takes what is left and scrolls; under a list row it is its last few lines.
         chatStyle={place.dock || place.sheet ? { flex: 1 } : undefined}
@@ -486,7 +503,8 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
       </Detail>
     ),
     [theme, paseo, shown, reducedMotion, latest, feed.live, online, now, closedList, navigation, openAgent, setDialog,
-      openRequest, pendingByAgent, sheet, busy, team, focusOnMap, showAgent, privateMode],
+      openRequest, pendingByAgent, sheet, busy, team, focusOnMap, showAgent, privateMode, privacyNotice,
+      privacyEnabled, openPrivacySettings, settings.status, reloadSettings],
   );
   const renderDetail = useCallback(
     (node: CrewNode, style: StyleProp<ViewStyle>) => detailFor(node, { dock: false, style }),
@@ -500,7 +518,7 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
       : scope
         ? "No agents in this workspace"
         : "No agents";
-  const noMatchLabel = query || filter !== "all" ? "No matching agents" : emptyLabel;
+  const noMatchLabel = query.trim() || filter !== "all" ? "No matching agents" : emptyLabel;
 
   // A visitor has no node in this forest; it still has a detail.
   const selectedNode = useMemo<CrewNode | undefined>(() => {
@@ -573,6 +591,17 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
 
   const room = roomEntries.find((entry) => entry.id === scope) ?? null;
   const currentRoomName = scope === null ? null : directory.workspaces.get(scope)?.name ?? room?.name ?? "This room";
+  const touchStatus = online === false ? (sources.agents.size > 0 ? "Disconnected · showing last known data" : "Disconnected")
+    : connection === "connecting" ? "Connecting to the host…"
+    : directory.phase === "loading" ? "Loading agents…"
+    : directory.error || directory.workspaceError ? "Could not refresh the directory" : null;
+  const totalAgents = STATE_ORDER.reduce((total, state) => total + counts[state], 0);
+  const compactSummary = [
+    `${totalAgents} ${totalAgents === 1 ? "agent" : "agents"}`,
+    counts["needs-input"] > 0 ? `${counts["needs-input"]} need you` : null,
+    counts.failed > 0 ? `${counts.failed} failed` : null,
+    counts["needs-input"] === 0 && counts.failed === 0 && counts.working > 0 ? `${counts.working} working` : null,
+  ].filter(Boolean).join(" · ");
   const changeQueueScope = (allRooms: boolean) => {
     setQueueAcrossRooms(allRooms);
     setNextRequests(null);
@@ -614,10 +643,13 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
     </View>
   );
   const zoomControls = (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+    <View style={{
+      flexDirection: "row", alignItems: "center", gap: space.xs,
+      ...(touch ? { padding: 2, borderRadius: radius.lg, backgroundColor: colors.surface1 } : {}),
+    }}>
       <IconButton theme={theme} icon="ZoomOut" label="Draw the office smaller" size={touch ? 44 : 32} disabled={zoomOut === null}
         onPress={() => zoomOut !== null && setZoom(zoomOut)} />
-      {zoom !== null ? <Chip theme={theme} touch={touch} label="Auto" selected={false} onPress={() => setZoom(null)} /> : null}
+      {zoom !== null || touch ? <Chip theme={theme} touch={touch} label="Auto" selected={zoom === null} onPress={() => setZoom(null)} /> : null}
       <IconButton theme={theme} icon="ZoomIn" label="Draw the office larger" size={touch ? 44 : 32} disabled={zoomIn === null}
         onPress={() => zoomIn !== null && setZoom(zoomIn)} />
     </View>
@@ -630,7 +662,9 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
             numberOfLines={1} style={{ minWidth: 44, justifyContent: "flex-start", paddingHorizontal: space.sm }}
             label={currentRoomName ?? "All rooms"} accessibilityLabel={`Change room, ${currentRoomName ?? "all rooms"}`}
             onPress={() => setSheet({ kind: "rooms" })} />
-          {!touch ? <Muted theme={theme} numberOfLines={1} size={12}>
+          {touch && directory.phase === "ready" ? <Muted theme={theme} numberOfLines={1} size={12}>
+            {compactSummary}{directory.truncated ? " · first 2000" : ""}{privateMode ? " · Private" : ""}
+          </Muted> : !touch ? <Muted theme={theme} numberOfLines={1} size={12}>
             {directory.phase === "loading" ? "Loading agents…" : summary(counts)}
             {directory.truncated ? " · first 2000" : ""}
             {privateMode ? " · Private" : ""}
@@ -649,18 +683,35 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
           label={counter("Inbox", officeRequests.length)} icon={touch ? undefined : "Inbox"} numberOfLines={1}
           accessibilityLabel={`Inbox, ${officeRequests.length} pending in ${currentRoomName ?? "all rooms"}`}
           style={touch ? { flex: 1, minWidth: 44, paddingHorizontal: space.xs } : undefined} onPress={showRequests} />
-        <Button theme={theme} size={touch ? "touch" : "sm"} variant="outline" label="Activity"
+        <Button theme={theme} size={touch ? "touch" : "sm"} variant="outline" label="Tools"
           icon={touch ? undefined : "Activity"} numberOfLines={1}
           style={touch ? { flex: 1, minWidth: 44, paddingHorizontal: space.xs } : undefined} onPress={() => setSheet({ kind: "tools" })} />
-        {!touch ? (
+        {touch ? (
+          <IconButton theme={theme} icon="RefreshCw" label="Refresh agents" size={44} onPress={directory.reload} />
+        ) : (
           <>
             <Button theme={theme} variant="secondary" label={query.trim() || "Find an agent"} icon="Search" numberOfLines={1}
               accessibilityLabel="Find an agent" style={{ flexShrink: 1, marginLeft: "auto" }} onPress={() => setSheet({ kind: "search" })} />
             {office ? zoomControls : null}
             <IconButton theme={theme} icon="RefreshCw" label="Refresh agents" size={32} onPress={directory.reload} />
           </>
-        ) : null}
+        )}
       </View>
+      {touch && office ? (
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+          <Muted theme={theme} size={13}>Office zoom</Muted>
+          {zoomControls}
+        </View>
+      ) : null}
+      {touch && (query.trim() || filter !== "all") ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+          <Muted theme={theme} size={13} numberOfLines={1} style={{ flex: 1 }}>
+            {[query.trim() ? `Search: ${query.trim()}` : null, filter !== "all" ? `Filter: ${STATE_LABEL[filter]}` : null]
+              .filter(Boolean).join(" · ")}
+          </Muted>
+          <Button theme={theme} size="touch" variant="ghost" label="Clear" onPress={() => { setQuery(""); setFilter("all"); }} />
+        </View>
+      ) : null}
       {!touch ? filterChips(false) : null}
       {!touch && office && selected && team.length > 0 ? (
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
@@ -668,8 +719,21 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
           <IconButton theme={theme} icon="X" label="Clear team focus" size={touch ? 44 : 28} onPress={() => setSelected(null)} />
         </View>
       ) : null}
-      {!touch && office && highlighted?.size === 0 ? <Muted theme={theme} size={13}>No matching agents</Muted> : null}
-      {!touch && directory.error ? <Text style={{ color: colors.statusDanger, fontSize: 13 }}>{privateMode ? "Could not refresh the directory" : directory.error}</Text> : null}
+      {office && highlighted?.size === 0 ? <Muted theme={theme} size={13}>No matching agents</Muted> : null}
+      {!touch && (directory.error || directory.workspaceError) ? <Text style={{ color: colors.statusDanger, fontSize: 13 }}>
+        {privateMode ? "Could not refresh the directory" : directory.error ?? directory.workspaceError}
+      </Text> : null}
+      {touch && touchStatus ? (
+        <View style={{ minHeight: 44, flexDirection: "row", alignItems: "center", gap: space.sm,
+          paddingLeft: space.md, borderRadius: radius.md, backgroundColor: colors.surface1 }}>
+          <Text accessibilityLiveRegion="polite" style={{ flex: 1, color: online === false ? colors.statusWarning
+            : directory.error || directory.workspaceError ? colors.statusDanger : colors.foregroundMuted, fontSize: 13 }}>
+            {touchStatus}
+          </Text>
+          {(directory.error || directory.workspaceError) && online !== false ? <Button theme={theme} size="touch" variant="outline"
+            label="Retry" onPress={directory.reload} /> : null}
+        </View>
+      ) : null}
     </View>
   );
   const closedRows = closedList ? closedList.nodes.map((node, index) => (
@@ -693,6 +757,8 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
   const dialogAgent = actions.dialog ? directory.agents.get(actions.dialog.agent.id) : undefined;
   const requestInDialog = actions.dialog ? dialogRequest(actions.dialog, directory.agents) : undefined;
   const fixedBody = actions.dialog ? requestInDialog !== undefined && !isQuestion(requestInDialog) && !privateMode : sheet?.kind === "agent";
+  // Fixed sheets opt out of Paseo's outer scroll, so their custom scrollers need a bounded parent.
+  const boundedFixedBody = touch && fixedBody;
   const title = actions.dialog ? agentDialogTitle(actions.dialog, directory.agents)
     : sheet?.kind === "agent" ? selectedNode ? displayTitle(selectedNode.agent) : "Agent"
     : sheet?.kind === "requests" ? "Inbox"
@@ -707,7 +773,7 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
     : sheet?.kind === "avatar" ? "Customize avatar"
     : sheet?.kind === "agent-menu" ? "Agent actions"
     : sheet?.kind === "agent-facts" ? "Agent details"
-    : sheet?.kind === "tools" ? "Activity"
+    : sheet?.kind === "tools" ? "Tools"
     : sheet?.kind === "operations" ? "Agent activity"
     : sheet?.kind === "board" ? "Task board"
     : sheet?.kind === "notices" ? "Notifications"
@@ -833,7 +899,9 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
       )}
 
       <Modal title={title} open={Boolean(sheet || actions.dialog)} onOpenChange={(open) => { if (!open) onCloseSheet(); }}>
-        <Modal.Content scrollable={!fixedBody} contentContainerStyle={{ padding: touch ? space.lg : space.xl, gap: space.md }}>
+        <Modal.Content scrollable={!fixedBody} style={boundedFixedBody ? { flex: 1, minHeight: 0 } : undefined}
+          contentContainerStyle={{ padding: touch ? space.lg : space.xl, gap: space.md,
+            ...(boundedFixedBody ? { flex: 1, minHeight: 0 } : {}) }}>
           {!actions.dialog && sheet?.back ? <Button theme={theme} size="touch" variant="ghost" icon="ArrowLeft"
             label="Back" style={{ alignSelf: "flex-start" }} onPress={() => setSheet(sheet.back ?? null)} /> : null}
           {actions.dialog ? (
@@ -864,8 +932,9 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
               environment={preferences} onEnvironment={(change) => void savePreferences((values) => ({ ...values, ...change }))}
               room={settingsRoom} initial={settingsRoom ? preferences.rooms[settingsRoom.id] ?? DEFAULT_ROOM : DEFAULT_ROOM}
               writable={settings.status === "ready" && !settings.saving}
-              error={settings.status === "ready" ? (privateMode ? null : settings.saveError)
-                : settings.status === "invalid" || settings.status === "error" ? "Saved settings are unavailable." : null}
+              error={settings.status === "loading" ? "Loading saved settings…"
+                : settings.status === "ready" ? (privateMode ? null : settings.saveError) : "Saved settings are unavailable."}
+              onRetrySettings={settings.status === "invalid" || settings.status === "error" ? reloadSettings : undefined}
               saveRoom={(next: RoomSetting) => settingsRoom ? savePreferences((values) => ({
                 ...values, rooms: { ...values.rooms, [settingsRoom.id]: next },
               })) : Promise.resolve(false)}
@@ -907,7 +976,7 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
               {filterChips(true)}
               {office ? zoomControls : null}
               <Button theme={theme} size="touch" variant="outline" label="Refresh agents" icon="RefreshCw" onPress={directory.reload} />
-              {directory.error ? <Muted theme={theme}>Could not refresh the directory.</Muted> : null}
+              {directory.error || directory.workspaceError ? <Muted theme={theme}>Could not refresh the directory.</Muted> : null}
               <Button theme={theme} size="touch" variant="default" label="Show filtered view" onPress={onCloseSheet} />
             </>
           ) : sheet?.kind === "closed" ? (
@@ -917,15 +986,17 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
               <Text selectable={!privateMode} style={{ color: colors.foreground, fontSize: 16, lineHeight: 24 }}>
                 {privateMode ? "Activity details hidden by Privacy Mode." : sheet.bubble.fullText ?? sheet.bubble.label}
               </Text>
-              {bubbleAgent && navigation ? <Button theme={theme} size="touch" variant="outline" label="Open agent chat"
+              {bubbleAgent && navigation ? <Button theme={theme} size="touch" variant="outline" icon="MessageSquare" label="Open agent chat"
                 onPress={() => openAgent(bubbleAgent)} /> : null}
             </>
           ) : sheet?.kind === "agent-menu" ? (
             actionAgent ? <>
               <Muted theme={theme} size={14}>{displayTitle(actionAgent)}</Muted>
-              {navigation ? <SheetRow theme={theme} title="Open in Paseo" icon="ArrowUpRight" onPress={() => openAgent(actionAgent)} /> : null}
+              {navigation ? <SheetRow theme={theme} title="Open chat in Paseo" icon="MessageSquare" onPress={() => openAgent(actionAgent)} /> : null}
               {!privateMode ? <SheetRow theme={theme} title="Message agent" icon="MessageSquare"
                 onPress={() => setDialog({ kind: "message", agent: actionAgent })} /> : null}
+              {!privateMode && actionAgent.status !== "closed" ? <SheetRow theme={theme} title="Set heartbeat" icon="Clock"
+                onPress={() => setDialog({ kind: "heartbeat", agent: actionAgent })} /> : null}
               <SheetRow theme={theme} title="Show on map" icon="Map" onPress={() => focusOnMap(actionAgent)} />
               <SheetRow theme={theme} title="Agent details" icon="Info"
                 onPress={() => setSheet({ kind: "agent-facts", agentId: actionAgent.id, back: sheet })} />
@@ -945,11 +1016,13 @@ export function CrewView({ scope: homeScope, theme, host, layout, navigation }: 
             <ArtPreview />
           ) : sheet?.kind === "tools" ? (
             <>
+              <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>Monitoring</Text>
               <SheetRow theme={theme} title="Agent activity" subtitle="Live timelines and latest snapshots" icon="Activity" onPress={() => setSheet({ kind: "operations", back: sheet })} />
               <SheetRow theme={theme} title="Task board" icon="ListTodo" onPress={() => setSheet({ kind: "board", workspaceId: scope, back: sheet })} />
               <SheetRow theme={theme} title="Notifications" icon="Bell" onPress={() => setSheet({ kind: "notices", back: sheet })} />
               <SheetRow theme={theme} title="Session replay" icon="History" onPress={() => setSheet({ kind: "replay", back: sheet })} />
               <SheetRow theme={theme} title="Office metrics" icon="ChartNoAxesColumn" onPress={() => setSheet({ kind: "metrics", back: sheet })} />
+              <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 14, fontWeight: "600", marginTop: space.sm }}>Preferences</Text>
               <SheetRow theme={theme} title="Privacy and export" icon="Shield" onPress={() => setSheet({ kind: "privacy", back: sheet })} />
               {touch ? <SheetRow theme={theme} title="Office settings" icon="Settings" onPress={() => setSheet({ kind: "settings", back: sheet })} /> : null}
             </>

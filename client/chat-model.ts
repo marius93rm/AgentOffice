@@ -22,17 +22,15 @@ import { oneLine, toolSummary } from "./tool-activity";
 export { toolSummary } from "./tool-activity";
 
 /**
- * How many entries a refetch asks for. A busy agent's tail is mostly thinking and tool calls,
- * which fold away: measured on busy agents, 20 entries came to 4-7 lines of text and 60 to
- * 13-19, at 77-115 KB a page, most of it tool output.
+ * How many recent entries a refetch asks for. Tool calls fold into one line in the UI.
  */
-export const CHAT_PAGE = 60;
+export const CHAT_PAGE = 24;
 /** How many lines the chat draws, a run of tool calls being one. */
 export const CHAT_ROWS = 24;
 /** How many items it holds at most, however few lines they fold into. */
-export const CHAT_MAX_ITEMS = 200;
+export const CHAT_MAX_ITEMS = 96;
 /** How much of one message the chat keeps. The rest is a line pointing to the full chat. */
-export const CHAT_TEXT_MAX = 2_000;
+export const CHAT_TEXT_MAX = 1_000;
 
 export type ChatItem =
   /** What somebody typed, as typed. Never read as a message from another agent, whatever it looks like. */
